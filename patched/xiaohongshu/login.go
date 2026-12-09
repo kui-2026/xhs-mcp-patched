@@ -2,6 +2,7 @@ package xiaohongshu
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/proto"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -262,7 +264,62 @@ func (a *LoginAction) Login(ctx context.Context) error {
 	return nil
 }
 
+const officialQRSelector = ".login-container .qrcode-img"
+
+func (a *LoginAction) fetchOfficialLoginQR(ctx context.Context, entryURL string) (string, bool, error) {
+	navCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	_ = a.page.Context(navCtx).Navigate(entryURL)
+	cancel()
+
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 25*time.Second)
+	defer cancelProbe()
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, 2*time.Second)
+		page := a.page.Context(attemptCtx)
+		result, err := page.Eval(loginStatusProbe)
+		if err == nil && result != nil {
+			var snap loginStatusSnapshot
+			if json.Unmarshal([]byte(result.Value.String()), &snap) == nil {
+				switch kind := loginPageKind(snap); kind {
+				case "LOGGED_IN":
+					cancelAttempt()
+					return "", true, nil
+				case "RISK_CONTROL", "UPSTREAM_LOGIN_ERROR", "REDNOTE_REDIRECT", "UNEXPECTED_SITE":
+					cancelAttempt()
+					return "", false, errors.Errorf("[%s] unexpected page during QR login", kind)
+				case "LOGGED_OUT":
+					if snap.QR {
+						loaded, _, _ := page.Has(officialQRSelector + ":is(img[src]):not([src=''])")
+						if loaded {
+							image, elErr := page.Element(officialQRSelector)
+							if elErr == nil && image != nil {
+								data, shotErr := image.Screenshot(proto.PageCaptureScreenshotFormatPng, 0)
+								if shotErr == nil && len(data) > 0 {
+									cancelAttempt()
+									return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data), false, nil
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		cancelAttempt()
+		select {
+		case <-probeCtx.Done():
+			return "", false, errors.New("[QR_NOT_READY] no official QR image appeared")
+		case <-ticker.C:
+		}
+	}
+}
+
 func (a *LoginAction) FetchQrcodeImage(ctx context.Context) (string, bool, error) {
+	entryURL := loginStatusEntryURL(os.Getenv("XHS_LOGIN_STATUS_ENTRY"))
+	if entryURL != loginStatusURL {
+		return a.fetchOfficialLoginQR(ctx, entryURL)
+	}
 	pp := a.page.Context(ctx)
 
 	// 导航到小红书首页，这会触发二维码弹窗
@@ -295,6 +352,23 @@ func (a *LoginAction) WaitForLogin(ctx context.Context) bool {
 		case <-ctx.Done():
 			return false
 		case <-ticker.C:
+			if loginStatusEntryURL(os.Getenv("XHS_LOGIN_STATUS_ENTRY")) != loginStatusURL {
+				probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				result, err := a.page.Context(probeCtx).Eval(loginStatusProbe)
+				cancel()
+				if err == nil && result != nil {
+					var snap loginStatusSnapshot
+					if json.Unmarshal([]byte(result.Value.String()), &snap) == nil {
+						switch loginPageKind(snap) {
+						case "LOGGED_IN":
+							return true
+						case "RISK_CONTROL", "UPSTREAM_LOGIN_ERROR", "REDNOTE_REDIRECT", "UNEXPECTED_SITE":
+							return false
+						}
+					}
+				}
+				continue
+			}
 			el, err := pp.Element(".main-container .user .link-wrapper .channel")
 			if err == nil && el != nil {
 				return true
