@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -20,6 +21,13 @@ func NewLogin(page *rod.Page) *LoginAction {
 }
 
 const loginStatusURL = "https://www.xiaohongshu.com/explore"
+
+func loginStatusEntryURL(entry string) string {
+	if strings.EqualFold(strings.TrimSpace(entry), "login") {
+		return "https://www.xiaohongshu.com/login"
+	}
+	return loginStatusURL
+}
 
 const loginStatusProbe = `() => {
 	const state = window.__INITIAL_STATE__;
@@ -66,7 +74,7 @@ func loginPageKind(s loginStatusSnapshot) string {
 		return "REDNOTE_REDIRECT"
 	case s.LoggedIn:
 		return "LOGGED_IN"
-	case s.Guest || s.QR || path == "/login" || path == "/login/":
+	case s.Guest || s.QR:
 		return "LOGGED_OUT"
 	case s.Sidebar:
 		return "LOGGED_IN"
@@ -77,7 +85,7 @@ func loginPageKind(s loginStatusSnapshot) string {
 
 func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	navCtx, cancelNav := context.WithTimeout(ctx, 12*time.Second)
-	navErr := a.page.Context(navCtx).Navigate(loginStatusURL)
+	navErr := a.page.Context(navCtx).Navigate(loginStatusEntryURL(os.Getenv("XHS_LOGIN_STATUS_ENTRY")))
 	navTimedOut := navCtx.Err() == context.DeadlineExceeded
 	cancelNav()
 	if err := ctx.Err(); err != nil {
@@ -90,7 +98,7 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	defer cancelProbe()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	var kind string
+	loggedOutSeen := false
 	for {
 		attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, time.Second)
 		result, err := a.page.Context(attemptCtx).Eval(loginStatusProbe)
@@ -98,12 +106,11 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 		if err == nil && result != nil {
 			var snap loginStatusSnapshot
 			if json.Unmarshal([]byte(result.Value.String()), &snap) == nil {
-				kind = loginPageKind(snap)
-				switch kind {
+				switch kind := loginPageKind(snap); kind {
 				case "LOGGED_IN":
 					return true, nil
 				case "LOGGED_OUT":
-					return false, nil
+					loggedOutSeen = true
 				case "RISK_CONTROL", "UPSTREAM_LOGIN_ERROR", "REDNOTE_REDIRECT", "UNEXPECTED_SITE":
 					return false, errors.Errorf("[%s] unexpected page during login status check", kind)
 				}
@@ -113,6 +120,9 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 		case <-probeCtx.Done():
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			if loggedOutSeen {
+				return false, nil
 			}
 			if navTimedOut {
 				return false, errors.New("[NAVIGATION_TIMEOUT] browser did not complete navigation or expose a usable login page")
