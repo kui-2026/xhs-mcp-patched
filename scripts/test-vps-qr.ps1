@@ -9,7 +9,7 @@ curl.exe -fsSL --max-time 60 -o $z 'https://nightly.link/kui-2026/xhs-mcp-patche
 if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash -ne 'e5ddc65ff2d668a9d456adf32f7a3a2871aabde49a7991852a04a240f0a534f5') { throw 'Download or checksum failed' }
 Expand-Archive -LiteralPath $z -DestinationPath $d
 $oldP=$env:XHS_USER_DATA_DIR; $oldC=$env:COOKIES_PATH; $oldE=$env:XHS_LOGIN_STATUS_ENTRY
-$p=$null; $stage='Startup'; $bg=[Console]::BackgroundColor
+$p=$null; $form=$null; $view=$null; $stage='Startup'; $bg=[Console]::BackgroundColor
 $base='http://127.0.0.1:18061'
 try {
     $env:XHS_USER_DATA_DIR=Join-Path $d 'chrome-profile'
@@ -29,44 +29,76 @@ try {
     $q=(Invoke-RestMethod "$base/api/v1/login/qrcode" -TimeoutSec 50).data
     if ($q.img -notmatch '^data:image/png;base64,(.+)$') { throw 'No QR image returned' }
     $stream=[IO.MemoryStream]::new([Convert]::FromBase64String($Matches[1]))
+    $img=[Drawing.Bitmap]::new($stream)
     try {
-        $img=[Drawing.Bitmap]::new($stream)
         try {
-            $x0=$img.Width; $y0=$img.Height; $x1=-1; $y1=-1
-            for ($y=0; $y -lt $img.Height; $y++) {
-                for ($x=0; $x -lt $img.Width; $x++) {
-                    if ($img.GetPixel($x,$y).GetBrightness() -lt 0.5) {
-                        $x0=[Math]::Min($x0,$x); $y0=[Math]::Min($y0,$y)
-                        $x1=[Math]::Max($x1,$x); $y1=[Math]::Max($y1,$y)
+            Add-Type -AssemblyName System.Windows.Forms
+            if (-not [Environment]::UserInteractive) { throw 'No interactive desktop' }
+            $form=[Windows.Forms.Form]::new()
+            $form.Text='Xiaohongshu - test login'
+            $form.StartPosition='CenterScreen'
+            $form.ClientSize=[Drawing.Size]::new(380,380)
+            $form.TopMost=$true
+            $form.BackColor=[Drawing.Color]::White
+            $picture=[Windows.Forms.PictureBox]::new()
+            $picture.Location=[Drawing.Point]::new(30,30)
+            $picture.Size=[Drawing.Size]::new(320,320)
+            $view=[Drawing.Bitmap]::new(320,320)
+            $g=[Drawing.Graphics]::FromImage($view)
+            try {
+                $g.Clear([Drawing.Color]::White)
+                $g.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+                $g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::Half
+                $scale=320.0/[Math]::Max($img.Width,$img.Height)
+                $w=[int][Math]::Floor($img.Width*$scale); $h=[int][Math]::Floor($img.Height*$scale)
+                $g.DrawImage($img,[Drawing.Rectangle]::new([int]((320-$w)/2),[int]((320-$h)/2),$w,$h))
+            } finally { $g.Dispose() }
+            $picture.Image=$view
+            $form.Controls.Add($picture)
+            $form.Show(); $form.Activate()
+            [Windows.Forms.Application]::DoEvents()
+        } catch {
+            if ($form) { $form.Dispose(); $form=$null }
+            Write-Host 'No image window; showing the QR in this console.'
+            $fg=[Console]::ForegroundColor; $enc=[Console]::OutputEncoding
+            try {
+                [Console]::OutputEncoding=[Text.Encoding]::UTF8
+                $size=[Math]::Min(80,[Console]::WindowWidth-10)
+                if ($size -lt 30) { throw 'Console is too narrow to display the QR' }
+                $dark=[bool[,]]::new($size+8,$size+8)
+                for ($y=0; $y -lt $size; $y++) {
+                    for ($x=0; $x -lt $size; $x++) {
+                        $px=[int][Math]::Floor(($x+0.5)*$img.Width/$size)
+                        $py=[int][Math]::Floor(($y+0.5)*$img.Height/$size)
+                        $dark[($x+4),($y+4)]=$img.GetPixel($px,$py).GetBrightness() -lt 0.5
                     }
                 }
-            }
-            if ($x1 -lt $x0) { throw 'QR image was blank' }
-            $u=$x0
-            while ($u -le $x1 -and $img.GetPixel($u,$y0).GetBrightness() -lt 0.5) { $u++ }
-            if ($u -eq $x0) { throw 'Could not read QR image' }
-            $n=21+4*[int][Math]::Round((7.0*($x1-$x0+1)/($u-$x0)-21)/4)
-            if ($n -lt 21 -or $n -gt 177 -or 2*($n+8) -ge [Console]::WindowWidth) { throw 'QR could not fit in this console' }
-            $sx=($x1-$x0+1)/[double]$n; $sy=($y1-$y0+1)/[double]$n
-            for ($y=-4; $y -lt ($n+4); $y++) {
-                for ($x=-4; $x -lt ($n+4); $x++) {
-                    $dark=$false
-                    if ($x -ge 0 -and $x -lt $n -and $y -ge 0 -and $y -lt $n) {
-                        $px=$x0+[int][Math]::Floor(($x+0.5)*$sx)
-                        $py=$y0+[int][Math]::Floor(($y+0.5)*$sy)
-                        $dark=$img.GetPixel($px,$py).GetBrightness() -lt 0.5
+                for ($y=0; $y -lt ($size+8); $y+=2) {
+                    for ($x=0; $x -lt ($size+8); $x++) {
+                        [Console]::ForegroundColor=if ($dark[$x,$y]) { 'Black' } else { 'White' }
+                        [Console]::BackgroundColor=if ($y+1 -lt ($size+8) -and $dark[$x,($y+1)]) { 'Black' } else { 'White' }
+                        [Console]::Write([char]0x2580)
                     }
-                    if ($dark) { [Console]::BackgroundColor='Black' } else { [Console]::BackgroundColor='White' }
-                    [Console]::Write('  ')
+                    [Console]::WriteLine()
                 }
-                [Console]::WriteLine()
+            } finally {
+                [Console]::ForegroundColor=$fg
+                [Console]::BackgroundColor=$bg
+                [Console]::OutputEncoding=$enc
             }
-        } finally { $img.Dispose() }
-    } finally { [Console]::BackgroundColor=$bg; $stream.Dispose() }
-    $stage='Scan'
-    Write-Host 'Scan with Xiaohongshu and confirm on your phone.'
-    $until=(Get-Date).AddSeconds(215)
-    while (-not (Test-Path -LiteralPath $env:COOKIES_PATH) -and (Get-Date) -lt $until) { Start-Sleep -Seconds 2 }
+        }
+        $stage='Scan'
+        Write-Host 'Scan with Xiaohongshu and confirm on your phone.'
+        $until=(Get-Date).AddSeconds(215)
+        while (-not (Test-Path -LiteralPath $env:COOKIES_PATH) -and (Get-Date) -lt $until) {
+            if ($form -and -not $form.IsDisposed) { [Windows.Forms.Application]::DoEvents() }
+            Start-Sleep -Milliseconds 250
+        }
+    } finally {
+        if ($form) { $form.Dispose() }
+        if ($view) { $view.Dispose() }
+        $img.Dispose(); $stream.Dispose()
+    }
     if (-not (Test-Path -LiteralPath $env:COOKIES_PATH)) { throw 'Login not confirmed before timeout' }
     Clear-Host
     Write-Host 'Scan: confirmed. Testing search...'
