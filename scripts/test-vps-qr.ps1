@@ -1,3 +1,7 @@
+param(
+    [Parameter(Mandatory=$true)][ValidatePattern('^\d+$')][string]$ArtifactId,
+    [Parameter(Mandatory=$true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ArtifactSha256
+)
 $ErrorActionPreference = 'Stop'
 if (Get-NetTCPConnection -LocalPort 18061 -State Listen -ErrorAction SilentlyContinue) { throw '18061 already in use; nothing started' }
 Add-Type -AssemblyName System.Drawing
@@ -5,8 +9,8 @@ $d = Join-Path $env:TEMP ('xhs-qr-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $d | Out-Null
 $z = Join-Path $d 'test.zip'
 Write-Host 'Downloading the verified test build...'
-curl.exe -fsSL --max-time 60 -o $z 'https://nightly.link/kui-2026/xhs-mcp-patched/actions/artifacts/16298068741.zip'
-if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash -ne 'e5ddc65ff2d668a9d456adf32f7a3a2871aabde49a7991852a04a240f0a534f5') { throw 'Download or checksum failed' }
+curl.exe -fsSL --max-time 60 -o $z "https://nightly.link/kui-2026/xhs-mcp-patched/actions/artifacts/$ArtifactId.zip"
+if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $z -Algorithm SHA256).Hash -ne $ArtifactSha256) { throw 'Download or checksum failed' }
 Expand-Archive -LiteralPath $z -DestinationPath $d
 $oldP=$env:XHS_USER_DATA_DIR; $oldC=$env:COOKIES_PATH; $oldE=$env:XHS_LOGIN_STATUS_ENTRY
 $p=$null; $form=$null; $view=$null; $stage='Startup'; $bg=[Console]::BackgroundColor
@@ -88,21 +92,30 @@ try {
             }
         }
         $stage='Scan'
-        Write-Host 'Scan with Xiaohongshu and confirm on your phone.'
+        Write-Host 'Scan with Xiaohongshu and confirm on your phone. Then click the terminal and press Enter.'
         $until=(Get-Date).AddSeconds(215)
-        while (-not (Test-Path -LiteralPath $env:COOKIES_PATH) -and (Get-Date) -lt $until) {
+        $confirmed=$false
+        while ((Get-Date) -lt $until) {
             if ($form -and -not $form.IsDisposed) { [Windows.Forms.Application]::DoEvents() }
+            if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter') { $confirmed=$true; break }
             Start-Sleep -Milliseconds 250
         }
+        if (-not $confirmed) { throw 'No manual confirmation before timeout' }
     } finally {
         if ($form) { $form.Dispose() }
         if ($view) { $view.Dispose() }
         $img.Dispose(); $stream.Dispose()
     }
-    if (-not (Test-Path -LiteralPath $env:COOKIES_PATH)) { throw 'Login not confirmed before timeout' }
     Clear-Host
-    Write-Host 'Scan: confirmed. Testing search...'
+    $stage='Login'
+    Write-Host 'Checking the new session...'
+    $saveUntil=(Get-Date).AddSeconds(12)
+    while (-not (Test-Path -LiteralPath $env:COOKIES_PATH) -and (Get-Date) -lt $saveUntil) { Start-Sleep -Milliseconds 500 }
+    if (-not (Test-Path -LiteralPath $env:COOKIES_PATH)) { throw 'The test server did not save a signed-in session; search not attempted' }
     Start-Sleep -Seconds 3
+    $login=Invoke-RestMethod "$base/api/v1/login/status" -TimeoutSec 50
+    if (-not $login.success -or $login.data.is_logged_in -ne $true) { throw 'The test server could not verify sign-in; search not attempted' }
+    Write-Host 'Login: verified. Testing search...'
     $stage='Search'
     $r=Invoke-RestMethod "$base/api/v1/feeds/search?keyword=Switch" -TimeoutSec 65
     "Search: success=$($r.success) count=$($r.data.count)"
@@ -113,5 +126,9 @@ try {
     [Console]::BackgroundColor=$bg
     if ($p -and -not $p.HasExited) { Stop-Process -InputObject $p -ErrorAction SilentlyContinue }
     $env:XHS_USER_DATA_DIR=$oldP; $env:COOKIES_PATH=$oldC; $env:XHS_LOGIN_STATUS_ENTRY=$oldE
+    if ($stage -eq 'Search') {
+        $frames=Select-String -Path (Join-Path $d '*.log') -Pattern 'xiaohongshu/(?:[a-z_]+\.go):\d+|\b(?:RISK_CONTROL|LOGIN_REQUIRED|REDNOTE_REDIRECT|UPSTREAM_LOGIN_ERROR)\b' -AllMatches -ErrorAction SilentlyContinue
+        $frames | ForEach-Object { $_.Matches.Value } | Select-Object -Unique -First 8
+    }
     "Test folder: $d"
 }
