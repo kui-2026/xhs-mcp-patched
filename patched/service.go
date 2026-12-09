@@ -137,10 +137,8 @@ func (s *XiaohongshuService) GetLoginQrcode(ctx context.Context) (*LoginQrcodeRe
 	b := newBrowser()
 	page := b.NewPage()
 
-	deferFunc := func() {
-		_ = page.Close()
-		b.Close()
-	}
+	// The QR flow owns its browser; closing the browser also closes this page.
+	deferFunc := b.Close
 
 	loginAction := xiaohongshu.NewLogin(page)
 

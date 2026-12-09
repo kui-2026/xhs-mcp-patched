@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -29,6 +30,7 @@ type sharedBrowser struct {
 	cookieMtime time.Time
 	createdAt   time.Time
 	pages       int
+	needsRecycle bool
 }
 
 var browserPool sharedBrowser
@@ -59,12 +61,15 @@ func (p *sharedBrowser) closeLocked(reason string) {
 		p.b.Close()
 	}()
 	p.b = nil
+	p.needsRecycle = false
 }
 
 func (p *sharedBrowser) staleReasonLocked() string {
 	switch {
 	case p.b == nil:
 		return ""
+	case p.needsRecycle:
+		return "上次关页失败"
 	case !cookieFileMtime().Equal(p.cookieMtime):
 		return "cookies 文件已变化"
 	case time.Since(p.createdAt) > sharedBrowserMaxAge:
@@ -122,11 +127,20 @@ func acquirePage() (*headless_browser.Browser, *rod.Page) {
 
 // releasePage 请求结束：关掉页面；不复用时连浏览器一起关。
 func releasePage(b *headless_browser.Browser, page *rod.Page) {
-	if err := page.Close(); err != nil {
-		logrus.Debugf("关闭页面出错: %v", err)
-	}
 	if !browserReuseEnabled() {
 		b.Close()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := page.Context(ctx).Close()
+	if err != nil || ctx.Err() != nil {
+		logrus.Warn("共享浏览器关页失败；下次使用前回收当前实例")
+		browserPool.mu.Lock()
+		if browserPool.b == b {
+			browserPool.needsRecycle = true
+		}
+		browserPool.mu.Unlock()
 	}
 }
 
