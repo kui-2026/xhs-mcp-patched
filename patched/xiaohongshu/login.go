@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/pkg/errors"
+	log "github.com/sirupsen/logrus"
 )
 
 type LoginAction struct {
@@ -38,6 +39,11 @@ const loginStatusProbe = `() => {
 	const loggedIn = user && unwrap(user.loggedIn);
 	return JSON.stringify({
 		url: location.href,
+		ready: document.readyState,
+		initialState: Boolean(state),
+		userState: Boolean(user),
+		hasForm: Boolean(document.querySelector("form")),
+		hasBodyContent: Boolean(document.body && document.body.children.length),
 		loggedIn: Boolean(loggedIn === true || (info && !info.guest && (info.userId || info.user_id))),
 		sidebar: Boolean(document.querySelector(".main-container .user .link-wrapper .channel")),
 		guest: Boolean(info && info.guest === true),
@@ -46,11 +52,55 @@ const loginStatusProbe = `() => {
 }`
 
 type loginStatusSnapshot struct {
-	URL      string `json:"url"`
-	LoggedIn bool   `json:"loggedIn"`
-	Sidebar  bool   `json:"sidebar"`
-	Guest    bool   `json:"guest"`
-	QR       bool   `json:"qr"`
+	URL            string `json:"url"`
+	LoggedIn       bool   `json:"loggedIn"`
+	Sidebar        bool   `json:"sidebar"`
+	Guest          bool   `json:"guest"`
+	QR             bool   `json:"qr"`
+	Ready          string `json:"ready"`
+	InitialState   bool   `json:"initialState"`
+	UserState      bool   `json:"userState"`
+	HasForm        bool   `json:"hasForm"`
+	HasBodyContent bool   `json:"hasBodyContent"`
+}
+
+// Return only allowlisted labels, never raw URLs, query strings, or DOM text.
+func (s loginStatusSnapshot) diagnosticLocation() (site, route, ready string) {
+	site, route, ready = "none", "unknown", "unknown"
+	if u, err := url.Parse(s.URL); err == nil && s.URL != "" {
+		switch strings.ToLower(u.Hostname()) {
+		case "xiaohongshu.com", "www.xiaohongshu.com":
+			site = "xiaohongshu.com"
+		case "rednote.com", "www.rednote.com":
+			site = "rednote.com"
+		default:
+			site = "other"
+		}
+		switch {
+		case u.Scheme == "about" && u.Opaque == "blank":
+			site, route = "browser", "about:blank"
+		case u.Scheme == "chrome-error":
+			site, route = "browser", "chrome-error"
+		case site == "xiaohongshu.com" || site == "rednote.com":
+			switch strings.TrimSuffix(u.Path, "/") {
+			case "":
+				route = "/"
+			case "/login", "/explore", "/website-login/error", "/web-site-login/error":
+				route = strings.TrimSuffix(u.Path, "/")
+			default:
+				if kind := loginPageKind(s); kind == "RISK_CONTROL" {
+					route = "verification"
+				} else {
+					route = "other"
+				}
+			}
+		}
+	}
+	switch s.Ready {
+	case "loading", "interactive", "complete":
+		ready = s.Ready
+	}
+	return
 }
 
 // Only return fixed labels; never include URL parameters, page text, or account data.
@@ -99,13 +149,18 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	loggedOutSeen := false
+	var last loginStatusSnapshot
+	attempts, snapshots := 0, 0
 	for {
+		attempts++
 		attemptCtx, cancelAttempt := context.WithTimeout(probeCtx, time.Second)
 		result, err := a.page.Context(attemptCtx).Eval(loginStatusProbe)
 		cancelAttempt()
 		if err == nil && result != nil {
 			var snap loginStatusSnapshot
 			if json.Unmarshal([]byte(result.Value.String()), &snap) == nil {
+				last = snap
+				snapshots++
 				switch kind := loginPageKind(snap); kind {
 				case "LOGGED_IN":
 					return true, nil
@@ -124,6 +179,9 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 			if loggedOutSeen {
 				return false, nil
 			}
+			site, route, ready := last.diagnosticLocation()
+			log.Infof("XHS_LOGIN_DIAG site=%s route=%s ready=%s body=%t form=%t initial_state=%t user_state=%t attempts=%d snapshots=%d navigation_error=%t navigation_timeout=%t",
+				site, route, ready, last.HasBodyContent, last.HasForm, last.InitialState, last.UserState, attempts, snapshots, navErr != nil, navTimedOut)
 			if navTimedOut {
 				return false, errors.New("[NAVIGATION_TIMEOUT] browser did not complete navigation or expose a usable login page")
 			}
