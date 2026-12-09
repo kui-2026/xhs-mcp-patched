@@ -37,11 +37,16 @@ const loginStatusProbe = `() => {
 		? (x.value !== undefined ? x.value : (x._value !== undefined ? x._value : x)) : x;
 	const info = user && unwrap(user.userInfo);
 	const loggedIn = user && unwrap(user.loggedIn);
+	const app = document.querySelector("#app");
 	return JSON.stringify({
 		url: location.href,
 		ready: document.readyState,
 		initialState: Boolean(state),
 		userState: Boolean(user),
+		appMounted: Boolean(app && app.childElementCount),
+		userInfoPresent: Boolean(info && typeof info === "object"),
+		loginFlagPresent: typeof loggedIn === "boolean",
+		guestFlagPresent: Boolean(info && typeof unwrap(info.guest) === "boolean"),
 		hasForm: Boolean(document.querySelector("form")),
 		hasBodyContent: Boolean(document.body && document.body.children.length),
 		loggedIn: Boolean(loggedIn === true || (info && !info.guest && (info.userId || info.user_id))),
@@ -52,16 +57,20 @@ const loginStatusProbe = `() => {
 }`
 
 type loginStatusSnapshot struct {
-	URL            string `json:"url"`
-	LoggedIn       bool   `json:"loggedIn"`
-	Sidebar        bool   `json:"sidebar"`
-	Guest          bool   `json:"guest"`
-	QR             bool   `json:"qr"`
-	Ready          string `json:"ready"`
-	InitialState   bool   `json:"initialState"`
-	UserState      bool   `json:"userState"`
-	HasForm        bool   `json:"hasForm"`
-	HasBodyContent bool   `json:"hasBodyContent"`
+	URL               string `json:"url"`
+	LoggedIn          bool   `json:"loggedIn"`
+	Sidebar           bool   `json:"sidebar"`
+	Guest             bool   `json:"guest"`
+	QR                bool   `json:"qr"`
+	Ready             string `json:"ready"`
+	InitialState      bool   `json:"initialState"`
+	UserState         bool   `json:"userState"`
+	AppMounted        bool   `json:"appMounted"`
+	UserInfoPresent   bool   `json:"userInfoPresent"`
+	LoginFlagPresent  bool   `json:"loginFlagPresent"`
+	GuestFlagPresent  bool   `json:"guestFlagPresent"`
+	HasForm           bool   `json:"hasForm"`
+	HasBodyContent    bool   `json:"hasBodyContent"`
 }
 
 // Return only allowlisted labels, never raw URLs, query strings, or DOM text.
@@ -135,7 +144,8 @@ func loginPageKind(s loginStatusSnapshot) string {
 
 func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 	navCtx, cancelNav := context.WithTimeout(ctx, 12*time.Second)
-	navErr := a.page.Context(navCtx).Navigate(loginStatusEntryURL(os.Getenv("XHS_LOGIN_STATUS_ENTRY")))
+	entryURL := loginStatusEntryURL(os.Getenv("XHS_LOGIN_STATUS_ENTRY"))
+	navErr := a.page.Context(navCtx).Navigate(entryURL)
 	navTimedOut := navCtx.Err() == context.DeadlineExceeded
 	cancelNav()
 	if err := ctx.Err(); err != nil {
@@ -144,12 +154,18 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 
 	// A navigation timeout does not prove that nothing committed. Probe the page
 	// in a separate budget and never wait for all subresources to finish.
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
+	probeBudget := 5 * time.Second
+	if entryURL != loginStatusURL {
+		// The opt-in login page can remain interactive while its UI initializes.
+		probeBudget = 20 * time.Second
+	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, probeBudget)
 	defer cancelProbe()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	loggedOutSeen := false
 	var last loginStatusSnapshot
+	completedSeen := false
 	attempts, snapshots := 0, 0
 	for {
 		attempts++
@@ -160,6 +176,7 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 			var snap loginStatusSnapshot
 			if json.Unmarshal([]byte(result.Value.String()), &snap) == nil {
 				last = snap
+				completedSeen = completedSeen || snap.Ready == "complete"
 				snapshots++
 				switch kind := loginPageKind(snap); kind {
 				case "LOGGED_IN":
@@ -180,8 +197,8 @@ func (a *LoginAction) CheckLoginStatus(ctx context.Context) (bool, error) {
 				return false, nil
 			}
 			site, route, ready := last.diagnosticLocation()
-			log.Infof("XHS_LOGIN_DIAG site=%s route=%s ready=%s body=%t form=%t initial_state=%t user_state=%t attempts=%d snapshots=%d navigation_error=%t navigation_timeout=%t",
-				site, route, ready, last.HasBodyContent, last.HasForm, last.InitialState, last.UserState, attempts, snapshots, navErr != nil, navTimedOut)
+			log.Infof("XHS_LOGIN_DIAG site=%s route=%s ready=%s complete_seen=%t app_mounted=%t form=%t initial_state=%t user_state=%t user_info=%t login_flag=%t guest_flag=%t attempts=%d snapshots=%d navigation_error=%t navigation_timeout=%t",
+				site, route, ready, completedSeen, last.AppMounted, last.HasForm, last.InitialState, last.UserState, last.UserInfoPresent, last.LoginFlagPresent, last.GuestFlagPresent, attempts, snapshots, navErr != nil, navTimedOut)
 			if navTimedOut {
 				return false, errors.New("[NAVIGATION_TIMEOUT] browser did not complete navigation or expose a usable login page")
 			}
