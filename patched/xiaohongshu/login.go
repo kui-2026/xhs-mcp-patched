@@ -40,6 +40,9 @@ const loginStatusProbe = `() => {
 	const info = user && unwrap(user.userInfo);
 	const loggedIn = user && unwrap(user.loggedIn);
 	const app = document.querySelector("#app");
+	const qr = document.querySelector(".login-container .qrcode-img");
+	const qrVisible = Boolean(qr && qr.getClientRects().length && getComputedStyle(qr).visibility === "visible");
+	const hasAccountID = Boolean(info && (unwrap(info.userId) || unwrap(info.user_id)));
 	return JSON.stringify({
 		url: location.href,
 		ready: document.readyState,
@@ -54,7 +57,9 @@ const loginStatusProbe = `() => {
 		loggedIn: Boolean(loggedIn === true || (info && !info.guest && (info.userId || info.user_id))),
 		sidebar: Boolean(document.querySelector(".main-container .user .link-wrapper .channel")),
 		guest: Boolean(info && info.guest === true),
-		qr: Boolean(document.querySelector(".login-container .qrcode-img")),
+		qr: Boolean(qr),
+		qrVisible,
+		accountSession: Boolean(hasAccountID && info && unwrap(info.guest) !== true && loggedIn === true),
 	});
 }`
 
@@ -64,6 +69,8 @@ type loginStatusSnapshot struct {
 	Sidebar           bool   `json:"sidebar"`
 	Guest             bool   `json:"guest"`
 	QR                bool   `json:"qr"`
+	QRVisible         bool   `json:"qrVisible"`
+	AccountSession    bool   `json:"accountSession"`
 	Ready             string `json:"ready"`
 	InitialState      bool   `json:"initialState"`
 	UserState         bool   `json:"userState"`
@@ -133,6 +140,15 @@ func loginPageKind(s loginStatusSnapshot) string {
 		return "UPSTREAM_LOGIN_ERROR"
 	case rednote:
 		return "REDNOTE_REDIRECT"
+	case s.QRVisible:
+		return "LOGGED_OUT"
+	case (path == "/login" || path == "/login/") && s.AccountSession:
+		return "LOGGED_IN"
+	case path == "/login" || path == "/login/":
+		if s.Guest || s.QR {
+			return "LOGGED_OUT"
+		}
+		return "PAGE_NOT_READY"
 	case s.LoggedIn:
 		return "LOGGED_IN"
 	case s.Guest || s.QR:
@@ -361,7 +377,9 @@ func (a *LoginAction) WaitForLogin(ctx context.Context) bool {
 					if json.Unmarshal([]byte(result.Value.String()), &snap) == nil {
 						switch loginPageKind(snap) {
 						case "LOGGED_IN":
-							return true
+							if snap.AccountSession && !snap.QRVisible {
+								return true
+							}
 						case "RISK_CONTROL", "UPSTREAM_LOGIN_ERROR", "REDNOTE_REDIRECT", "UNEXPECTED_SITE":
 							return false
 						}
